@@ -13,6 +13,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const dataDir = path.join(__dirname, "data");
+// Keep credentials from recorded requests out of generated fixture snapshots.
+export const snapshotRedaction = { headers: ["authorization", "cookie", "x-xsrf-token", "x-api-key", "x-auth-token"] };
+
 const readDirectory = (dir: string): { file: string; har: Har }[] => {
   const files = fs.readdirSync(dir);
   const all = [];

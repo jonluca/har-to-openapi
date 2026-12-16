@@ -1,8 +1,7 @@
 import type { Cookie } from "har-format";
-import type { ParameterObject, SchemaObject } from "@loopback/openapi-v3-types";
+import type { SchemaObject } from "@loopback/openapi-v3-types";
 import { camelCase, startCase, uniq } from "lodash-es";
 import {
-  coerceExampleValue,
   getIntegerDigitCount,
   getNumericParameterSchema,
   inferScalarSchema,
@@ -50,20 +49,14 @@ export const getTypenameFromPath = (path: string) => {
 export const parameterizeUrl = (path: string, minLengthForNumericPath = 3, inferParameterTypes = true) => {
   const parts = path.replace(/^\//, "").split("/");
   const parameterizedParts = [];
-  const parameters: ParameterObject[] = [];
+  const parameters: Array<{ name: string; rawValue: string; schema: SchemaObject }> = [];
   const addParameter = (id: string, part: string, schema: SchemaObject) => {
     const prefix = id;
     const count = parameters.filter((p) => p.name.startsWith(prefix)).length;
     const suffix = count > 0 ? `${count}` : "";
     const name = `${prefix}${suffix}`;
-    const example = coerceExampleValue(part, schema);
-    parameters.push({
-      in: "path",
-      name,
-      required: true,
-      schema: { ...schema, default: example },
-      example,
-    } as ParameterObject);
+    // Coerce the example only once the schema has been merged across captures.
+    parameters.push({ name, rawValue: part, schema });
     parameterizedParts.push(`{${name}}`);
   };
   for (const part of parts) {

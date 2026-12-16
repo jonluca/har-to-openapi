@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { Har } from "har-format";
@@ -186,7 +186,18 @@ const resolveFromCwd = (cwd: string, targetPath: string) => {
   if (targetPath === "-") {
     return targetPath;
   }
-  return path.isAbsolute(targetPath) ? targetPath : path.resolve(cwd, targetPath);
+  return path.resolve(cwd, targetPath);
+};
+
+// stat follows symlinks and identifies hard links and case aliases on the current filesystem.
+const fileIdentity = async (file: string) => {
+  try {
+    const { dev, ino } = await stat(file, { bigint: true });
+    return `${dev}:${ino}`;
+  } catch {
+    // For missing files, compare normalized paths and let the read/write report any I/O error.
+    return file;
+  }
 };
 
 const normalizeFormat = (value: string): CliFormat => {
@@ -398,22 +409,42 @@ const parseCliArgs = (argv: string[]): ParsedCliArgs => {
   return parsed;
 };
 
-const loadObjectFile = async (filePath: string, dependencies: CliDependencies): Promise<Record<string, unknown>> => {
-  const resolvedPath = resolveFromCwd(dependencies.cwd, filePath);
-  const rawConfig = await dependencies.readTextFile(resolvedPath);
-  let parsedConfig: unknown;
-
+const loadObjectFile = async (
+  filePath: string,
+  kind: "config" | "overlay",
+  dependencies: CliDependencies,
+  diagnostics: ConversionDiagnostic[],
+): Promise<Record<string, unknown>> => {
+  let rawConfig: string;
   try {
-    parsedConfig = JSON.parse(rawConfig) as unknown;
+    rawConfig = await dependencies.readTextFile(resolveFromCwd(dependencies.cwd, filePath));
   } catch {
-    parsedConfig = YAML.load(rawConfig, { schema: YAML.CORE_SCHEMA.withTags(YAML.mergeTag) });
+    diagnostics.push({
+      level: "error",
+      code: `${kind}-read-failed`,
+      message: `Could not read ${kind} file ${filePath}.`,
+    });
+    return {};
   }
-
-  if (!parsedConfig || typeof parsedConfig !== "object" || Array.isArray(parsedConfig)) {
-    throw new Error(`Expected ${filePath} to contain a JSON or YAML object.`);
+  let parsedConfig: unknown;
+  try {
+    parsedConfig = JSON.parse(rawConfig);
+  } catch {
+    try {
+      parsedConfig = YAML.load(rawConfig, { schema: YAML.CORE_SCHEMA.withTags(YAML.mergeTag) });
+    } catch {
+      // YAML errors may quote the contents of the file, including private values.
+    }
   }
-
-  return parsedConfig as Record<string, unknown>;
+  if (parsedConfig && typeof parsedConfig === "object" && !Array.isArray(parsedConfig)) {
+    return parsedConfig as Record<string, unknown>;
+  }
+  diagnostics.push({
+    level: "error",
+    code: `invalid-${kind}`,
+    message: `Expected ${filePath} to contain a JSON or YAML object.`,
+  });
+  return {};
 };
 
 const loadHar = async (
@@ -434,7 +465,7 @@ const loadHar = async (
     };
   }
   try {
-    return { har: JSON.parse(input) as Har };
+    return { har: JSON.parse(input.replace(/^\uFEFF/, "")) as Har };
   } catch {
     return {
       diagnostic: {
@@ -474,9 +505,18 @@ const getSpecFilename = (spec: HarToOpenAPISpec, index: number, format: CliForma
 
 export const runCli = async (argv = process.argv.slice(2), overrides?: Partial<CliDependencies>): Promise<number> => {
   const dependencies = getDependencies(overrides);
+  const identify = overrides?.writeTextFile ? async (file: string) => file : fileIdentity;
+  let outputPaths: string[] = [];
   let reportPath: string | undefined;
   let report: ConversionReport | undefined;
   let reportWritten = false;
+
+  const checkReportPath = async (outputIds: string[]) => {
+    if (reportPath && reportPath !== "-" && outputIds.includes(await identify(reportPath))) {
+      reportPath = undefined;
+      throw new Error("--report must not overwrite a generated spec file.");
+    }
+  };
 
   const writeReport = async () => {
     if (!reportPath || !report || reportWritten) {
@@ -486,14 +526,16 @@ export const runCli = async (argv = process.argv.slice(2), overrides?: Partial<C
     if (reportPath === "-") {
       dependencies.stderr(contents);
     } else {
-      await dependencies.writeTextFile(resolveFromCwd(dependencies.cwd, reportPath), contents);
+      // Two previously missing paths can refer to the same file once the spec exists.
+      await checkReportPath(await Promise.all(outputPaths.map(identify)));
+      await dependencies.writeTextFile(reportPath, contents);
     }
     reportWritten = true;
   };
 
   try {
     const parsedArgs = parseCliArgs(argv);
-    reportPath = parsedArgs.reportPath;
+    reportPath = parsedArgs.reportPath && resolveFromCwd(dependencies.cwd, parsedArgs.reportPath);
 
     if (parsedArgs.showHelp) {
       dependencies.stdout(HELP_TEXT);
@@ -506,18 +548,40 @@ export const runCli = async (argv = process.argv.slice(2), overrides?: Partial<C
       }
       parsedArgs.inputPaths.push("-");
     }
-    if (
-      reportPath &&
-      parsedArgs.outputPath &&
-      resolveFromCwd(dependencies.cwd, reportPath) === resolveFromCwd(dependencies.cwd, parsedArgs.outputPath)
-    ) {
-      throw new Error(`--report and --output must use different file paths.`);
+    const sourcePaths = [...parsedArgs.inputPaths, parsedArgs.configPath, parsedArgs.overlayPath]
+      .filter((file): file is string => file !== undefined && file !== "-")
+      .map((file) => resolveFromCwd(dependencies.cwd, file));
+    const writesToDisk = parsedArgs.outputPath || parsedArgs.outputDir || (reportPath && reportPath !== "-");
+    const sourceIds = new Set(writesToDisk ? await Promise.all(sourcePaths.map(identify)) : []);
+    const checkOutputs = async (paths: string[]) => {
+      const ids = await Promise.all(paths.map(identify));
+      await checkReportPath(ids);
+      if (ids.some((id) => sourceIds.has(id))) {
+        throw new Error("Generated specs must not overwrite a capture, config, or overlay file.");
+      }
+      if (new Set(ids).size !== ids.length) {
+        throw new Error("Generated specs must use different output files.");
+      }
+      outputPaths = paths;
+    };
+    const resolvedOutputPath = parsedArgs.outputPath && resolveFromCwd(dependencies.cwd, parsedArgs.outputPath);
+    if (reportPath && reportPath !== "-" && sourceIds.has(await identify(reportPath))) {
+      throw new Error("The report must not overwrite a capture, config, or overlay file.");
+    }
+    if (resolvedOutputPath) {
+      await checkOutputs([resolvedOutputPath]);
     }
 
     const loadedInputs = await Promise.all(
       parsedArgs.inputPaths.map((inputPath, inputIndex) => loadHar(inputPath, inputIndex, dependencies)),
     );
     const inputDiagnostics = loadedInputs.flatMap((input) => ("diagnostic" in input ? [input.diagnostic] : []));
+    const fileConfig = parsedArgs.configPath
+      ? await loadObjectFile(parsedArgs.configPath, "config", dependencies, inputDiagnostics)
+      : {};
+    const overlay = parsedArgs.overlayPath
+      ? await loadObjectFile(parsedArgs.overlayPath, "overlay", dependencies, inputDiagnostics)
+      : undefined;
     if (inputDiagnostics.length) {
       report = {
         inputCount: parsedArgs.inputPaths.length,
@@ -532,7 +596,6 @@ export const runCli = async (argv = process.argv.slice(2), overrides?: Partial<C
       throw new ConversionError(report);
     }
     const captures = loadedInputs.flatMap((input) => ("har" in input ? [input.har] : []));
-    const fileConfig = parsedArgs.configPath ? await loadObjectFile(parsedArgs.configPath, dependencies) : {};
     const config: Partial<HarToOpenAPIConfig> = {
       ...fileConfig,
       ...parsedArgs.overrides,
@@ -541,8 +604,12 @@ export const runCli = async (argv = process.argv.slice(2), overrides?: Partial<C
         report = conversionReport;
       },
     };
-    if (parsedArgs.overlayPath) {
-      config.overlay = (await loadObjectFile(parsedArgs.overlayPath, dependencies)) as unknown as OpenApiOverlay;
+    if (overlay) {
+      config.overlay = overlay as unknown as OpenApiOverlay;
+    }
+    // The JSON report already contains all diagnostics. Keep stderr machine-readable.
+    if (reportPath === "-" && config.logErrors === true) {
+      config.logErrors = false;
     }
 
     if (parsedArgs.multiSpec) {
@@ -550,23 +617,15 @@ export const runCli = async (argv = process.argv.slice(2), overrides?: Partial<C
 
       if (parsedArgs.outputDir) {
         const resolvedOutputDir = resolveFromCwd(dependencies.cwd, parsedArgs.outputDir);
-        const resolvedReportPath = reportPath && resolveFromCwd(dependencies.cwd, reportPath);
-        if (
-          resolvedReportPath &&
-          specs.some(
-            (spec, index) =>
-              path.join(resolvedOutputDir, getSpecFilename(spec, index, parsedArgs.format)) === resolvedReportPath,
-          )
-        ) {
-          reportPath = undefined;
-          throw new Error(`--report must not overwrite a generated spec file.`);
-        }
+        const destinations = specs.map((spec, index) =>
+          path.join(resolvedOutputDir, getSpecFilename(spec, index, parsedArgs.format)),
+        );
+        await checkOutputs(destinations);
         await dependencies.ensureDir(resolvedOutputDir);
 
         await Promise.all(
           specs.map(async (spec, index) => {
-            const destination = path.join(resolvedOutputDir, getSpecFilename(spec, index, parsedArgs.format));
-            await dependencies.writeTextFile(destination, renderSpec(spec, parsedArgs.format));
+            await dependencies.writeTextFile(destinations[index], renderSpec(spec, parsedArgs.format));
           }),
         );
       } else if (parsedArgs.format === "json") {
@@ -589,26 +648,30 @@ export const runCli = async (argv = process.argv.slice(2), overrides?: Partial<C
     }
 
     const spec = await generateSpec(captures, config);
-    await writeReport();
     const output = renderSpec(spec, parsedArgs.format);
 
-    if (parsedArgs.outputPath) {
-      const resolvedOutputPath = resolveFromCwd(dependencies.cwd, parsedArgs.outputPath);
+    if (resolvedOutputPath) {
       await dependencies.writeTextFile(resolvedOutputPath, output);
     } else {
       dependencies.stdout(output);
     }
 
+    await writeReport();
     return 0;
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (report && !(error instanceof ConversionError)) {
+      report.diagnostics.push({ level: "error", code: "output-write-failed", message });
+    }
     try {
       await writeReport();
     } catch (reportError) {
       const reportMessage = reportError instanceof Error ? reportError.message : String(reportError);
       dependencies.stderr(`Could not write conversion report: ${reportMessage}\n`);
     }
-    const message = error instanceof Error ? error.message : String(error);
-    dependencies.stderr(`${message}\n`);
+    if (reportPath !== "-" || !reportWritten) {
+      dependencies.stderr(`${message}\n`);
+    }
     return 1;
   }
 };

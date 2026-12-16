@@ -36,16 +36,31 @@ const handleRootReference = (input: Record<string, any>): JSONSchema => {
   return input;
 };
 
+// Quicktype assigns property names to a plain object, which drops "__proto__".
+// Escape the entire prefix so a real "__proto___" field remains distinct.
+const renameKeyPrefix = (from: string, to: string) => (_key: string, value: unknown) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return value;
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([name, field]) => [name.startsWith(from) ? to + name.slice(from.length) : name, field]),
+  );
+};
+
 export const quicktypeJSON = async (
   targetLanguage: LanguageName | TargetLanguage,
   typeName: string,
   sampleArray: string | string[],
 ) => {
   const jsonInput = jsonInputForTargetLanguage(targetLanguage);
+  const samples = [sampleArray].flat();
+  const escapeKeys = samples.some((sample) => /"__proto__"\s*:/.test(sample));
 
   await jsonInput.addSource({
     name: typeName,
-    samples: [sampleArray].flat(),
+    samples: escapeKeys
+      ? samples.map((sample) => JSON.stringify(JSON.parse(sample, renameKeyPrefix("__proto__", "__proto___"))))
+      : samples,
   });
 
   const inputData = new InputData();
@@ -61,7 +76,10 @@ export const quicktypeJSON = async (
     combineClasses: false,
   });
 
-  const returnJSON = JSON.parse(result.lines.join("\n"));
+  const returnJSON = JSON.parse(
+    result.lines.join("\n"),
+    escapeKeys ? renameKeyPrefix("__proto___", "__proto__") : undefined,
+  );
   const parser = new RefParser();
   const derefd = handleRootReference(cloneDeep(returnJSON));
   const dereferenced = await parser.dereference(derefd, {

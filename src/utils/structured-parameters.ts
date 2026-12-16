@@ -9,10 +9,10 @@ export const mergeParameterSchemas = (current: SchemaObject | undefined, next: S
   if (current.type === "array" || next.type === "array") {
     const previousItem = current.type === "array" ? current.items : current;
     const nextItem = next.type === "array" ? next.items : next;
-    return {
-      type: "array",
-      items: mergeParameterSchemas(previousItem as SchemaObject | undefined, (nextItem ?? {}) as SchemaObject),
-    };
+    const items = mergeParameterSchemas(previousItem as SchemaObject | undefined, (nextItem ?? {}) as SchemaObject);
+    // Keep captured defaults at the parameter level when promoting a scalar.
+    delete items.default;
+    return { type: "array", items };
   }
   if (current.type === "object" && next.type === "object") {
     const properties = Object.assign(Object.create(null), current.properties) as NonNullable<

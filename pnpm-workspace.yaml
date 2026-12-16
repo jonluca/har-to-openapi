@@ -1,0 +1,8 @@
+minimumReleaseAgeExclude:
+  - '@apidevtools/json-schema-ref-parser@16.1.2'
+  - '@babel/helper-string-parser@7.29.20'
+  - '@babel/helper-validator-identifier@7.29.20'
+  - '@babel/parser@7.29.20'
+  - '@babel/types@7.29.20'
+  - brace-expansion@5.1.5
+  - yargs-parser@22.0.1

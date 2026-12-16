@@ -1,7 +1,9 @@
 import { describe, expect, test } from "vitest";
 import type { OperationObject, ParameterObject } from "@loopback/openapi-v3-types";
+import type { Har } from "har-format";
 import { addQueryStringParams, buildRequestBodyFromSamples } from "../src/helpers.js";
 import type { BodySample } from "../src/helpers.js";
+import { generateSpec } from "../src/index.js";
 import type { InternalConfig } from "../src/types.js";
 
 const config = (overrides: Partial<InternalConfig> = {}): InternalConfig =>
@@ -10,6 +12,96 @@ const operation = () => ({ responses: {}, parameters: [] }) as OperationObject;
 const details = { urlPath: "/items", method: "post" };
 
 describe("inference regressions", () => {
+  test.each(["3.0.0", "3.1.0"] as const)(
+    "keeps observations independent when sibling objects share a schema in OpenAPI %s",
+    async (openapiVersion) => {
+      const mimeType = "application/json";
+      const samples = [
+        { buyer: { id: 1 }, seller: { id: 2 } },
+        { buyer: { id: 3 }, seller: {} },
+      ];
+      const result = await buildRequestBodyFromSamples(
+        samples.map((sample) => ({ postData: { mimeType, text: JSON.stringify(sample) } })),
+        details,
+        config({ openapiVersion, requiredness: "observed", includeInferenceEvidence: true }),
+      );
+      const schema = result!.content[mimeType].schema;
+      expect(schema).toMatchObject({
+        properties: {
+          buyer: {
+            required: ["id"],
+            "x-har-observations": { fields: { id: { presentCount: 2, presenceRatio: 1 } } },
+          },
+          seller: {
+            "x-har-observations": { fields: { id: { presentCount: 1, presenceRatio: 0.5 } } },
+          },
+        },
+      });
+      expect(schema).not.toHaveProperty("properties.seller.required");
+    },
+  );
+
+  test("keeps form fields named __proto__ when sorting the generated spec", async () => {
+    const mimeType = "application/x-www-form-urlencoded";
+    const capture = {
+      log: {
+        entries: [
+          {
+            request: { method: "POST", url: "https://example.com/items", postData: { mimeType, text: "__proto__=1" } },
+            response: { status: 204 },
+          },
+        ],
+      },
+    } as unknown as Har;
+    const { spec } = await generateSpec(capture, { examples: "multiple", includeInferenceEvidence: true });
+    const media = spec.paths["/items"].post.requestBody.content[mimeType];
+    expect(Object.keys(media.schema.properties)).toEqual(["__proto__"]);
+    expect(Object.keys(media.schema["x-har-observations"].fields)).toEqual(["__proto__"]);
+    expect(media.examples.sample_1.value).toEqual({ ["__proto__"]: 1 });
+  });
+
+  test.each(["3.0.0", "3.1.0"] as const)(
+    "preserves nested JSON keys named __proto__ and similar names in OpenAPI %s",
+    async (openapiVersion) => {
+      const mimeType = "application/json";
+      const sample = { ["__proto__"]: { ["__proto__"]: 2 }, __proto___: "ordinary", text: "__proto__" };
+      const result = await buildRequestBodyFromSamples(
+        [{ postData: { mimeType, text: JSON.stringify(sample) } }],
+        details,
+        config({ openapiVersion, requiredness: "observed" }),
+      );
+      const content = result!.content[mimeType];
+      expect(content.example).toEqual(sample);
+      expect(content.schema).toMatchObject({
+        properties: {
+          ["__proto__"]: { properties: { ["__proto__"]: { type: "integer" } }, required: ["__proto__"] },
+          __proto___: { type: "string" },
+          text: { type: "string" },
+        },
+        required: expect.arrayContaining(["__proto__", "__proto___", "text"]),
+      });
+    },
+  );
+
+  test("drops the previous scalar default when a repeated query parameter becomes an array", () => {
+    const op = operation();
+    addQueryStringParams(op, [{ name: "id", value: "23" }], config());
+    addQueryStringParams(
+      op,
+      [
+        { name: "id", value: "1" },
+        { name: "id", value: "2" },
+      ],
+      config(),
+    );
+
+    expect((op.parameters![0] as ParameterObject).schema).toEqual({
+      type: "array",
+      items: { type: "integer" },
+      default: [1, 2],
+    });
+  });
+
   test.each(["1e309", "-1e309"])("keeps non-finite numeric query value %s as a string", (value) => {
     const op = operation();
     addQueryStringParams(op, [{ name: "value", value }], config());

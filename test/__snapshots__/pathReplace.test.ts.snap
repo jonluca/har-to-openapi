@@ -124,7 +124,7 @@ exports[`pathReplace URLs > Can parse pathReplace 1`] = `
                   },
                 },
               },
-              "description": "",
+              "description": "Created",
               "headers": {},
             },
           },
@@ -229,7 +229,7 @@ paths:
                 required: []
                 title: LoginIDUUIDPostResponse
                 type: object
-          description: ''
+          description: Created
           headers: {}
       summary: Post Login Id By UUID
 servers:

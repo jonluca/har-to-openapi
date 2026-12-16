@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { addQueryStringParams } from "../src/helpers.js";
 import { postprocessSpec } from "../src/postprocess.js";
 import { validateSpec } from "../src/validation.js";
 
@@ -20,6 +21,46 @@ const callback = (schema: unknown) => ({
 });
 
 describe("postprocessing schema traversal regressions", () => {
+  test.each(["single", "multiple"] as const)("redacts bracket query names in %s deepObject examples", (examples) => {
+    const spec = document();
+    spec.paths["/users"] = response({ type: "string" });
+    const operation = spec.paths["/users"].get;
+    addQueryStringParams(
+      operation,
+      [
+        { name: "filter[token]", value: "query-secret" },
+        { name: "filter[Token]", value: "visible" },
+      ],
+      { inferParameterTypes: true, parseBracketParameters: true },
+    );
+
+    postprocessSpec(spec, {
+      examples,
+      reusableSchemas: true,
+      redact: { queryParameters: ["filter[token]"] },
+    });
+
+    const [parameter] = operation.parameters;
+    const expected = { token: "[REDACTED]", Token: "visible" };
+    expect(parameter.style).toBe("deepObject");
+    expect(examples === "single" ? parameter.example : parameter.examples.example1.value).toEqual(expected);
+    expect(spec.components.schemas.Filter.default).toEqual(expected);
+    expect(JSON.stringify(spec)).not.toContain("query-secret");
+  });
+
+  test.each(["contains", "unevaluatedItems"])("applies item pointers to %s schemas", (keyword) => {
+    const spec = document();
+    const field = { type: "string", example: "item-secret", enum: ["item-secret"] };
+    spec.paths["/users"] = response({
+      type: "array",
+      [keyword]: { type: "object", properties: { token: field } },
+    });
+
+    postprocessSpec(spec, { redact: { bodyPointers: ["/0/token"] } });
+
+    expect(field).toEqual({ type: "string", example: "[REDACTED]" });
+  });
+
   test("redacts captured values inside reusable callbacks", () => {
     const spec = document();
     spec.components = {

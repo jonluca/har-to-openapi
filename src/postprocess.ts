@@ -71,6 +71,7 @@ interface SampleContext {
   bodyPath: string[];
   force: boolean;
   pointers: boolean;
+  redactQueryField?: (name: string) => boolean;
   cookieHeader?: boolean;
   schema?: boolean;
 }
@@ -79,19 +80,15 @@ interface DocumentVisitors {
   samples?: (holder: ObjectNode, context: SampleContext) => void;
 }
 const schemaMaps = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"];
-const schemaSingles = [
+const wildcardSchemaKeywords = new Set([
   "items",
   "additionalProperties",
   "additionalItems",
   "contains",
-  "not",
-  "if",
-  "then",
-  "else",
-  "propertyNames",
   "unevaluatedProperties",
   "unevaluatedItems",
-];
+]);
+const schemaSingles = [...wildcardSchemaKeywords, "not", "if", "then", "else", "propertyNames"];
 const schemaArrays = ["allOf", "anyOf", "oneOf", "prefixItems"];
 
 /** Visit schema positions, never arbitrary data keys named schema/example/default. */
@@ -122,13 +119,7 @@ const schemaChildren = (
   }
   for (const keyword of schemaSingles) {
     if (isObject(schema[keyword])) {
-      visit(
-        schema[keyword],
-        schema,
-        keyword,
-        `/${keyword}`,
-        ["items", "additionalProperties", "unevaluatedProperties"].includes(keyword) ? "*" : undefined,
-      );
+      visit(schema[keyword], schema, keyword, `/${keyword}`, wildcardSchemaKeywords.has(keyword) ? "*" : undefined);
     }
   }
   for (const keyword of schemaArrays) {
@@ -257,6 +248,10 @@ const visitDocument = (spec: ObjectNode, visitors: DocumentVisitors, redact?: Re
       bodyPath: [],
       force,
       pointers: false,
+      redactQueryField:
+        location === "query" && parameter.style === "deepObject"
+          ? (field: string) => queries.has(`${parameterName}[${field}]`)
+          : undefined,
       cookieHeader: location === "header" && ["cookie", "set-cookie"].includes(parameterName.toLowerCase()),
     };
     visitors.samples?.(parameter, context);
@@ -371,18 +366,13 @@ export const visitSchemas = (spec: OpenApiSpec, visitor: (schema: ObjectNode, po
   visitDocument(spec, { schema: ({ schema, pointer }) => visitor(schema, pointer) });
 };
 
-const withoutObservations = (schema: ObjectNode, omitTitles = false): ObjectNode => {
-  const copy = { ...schema };
+const stripObservations = (copy: ObjectNode, omitTitles: boolean): ObjectNode => {
   delete copy["x-har-observations"];
   if (omitTitles) {
     delete copy.title;
   }
-  schemaChildren(schema, (_child, _parent, _key, suffix) => {
-    const [keyword] = pointerTokens(suffix);
-    copy[keyword] = structuredClone(schema[keyword]);
-  });
   schemaChildren(copy, (child, parent, key) => {
-    (parent as ObjectNode)[key] = withoutObservations(child, omitTitles);
+    (parent as ObjectNode)[key] = stripObservations(child, omitTitles);
   });
   if (
     Object.keys(copy).length === 1 &&
@@ -396,6 +386,9 @@ const withoutObservations = (schema: ObjectNode, omitTitles = false): ObjectNode
   }
   return copy;
 };
+// Clone once per model so stripping a wide properties map stays linear.
+const withoutObservations = (schema: ObjectNode, omitTitles = false): ObjectNode =>
+  stripObservations(structuredClone(schema), omitTitles);
 const schemaFingerprint = (schema: ObjectNode): string => canonical(withoutObservations(schema, true));
 const schemaEvidence = (schema: ObjectNode): ObjectNode | undefined => {
   const nested: ObjectNode = {};
@@ -561,7 +554,13 @@ const applyOverlay = (spec: ObjectNode, overlay?: OpenApiOverlay, capturedConstr
       pointer: string;
     }>;
     try {
-      matches = JSONPath({ path: action.target, json: spec, resultType: "all", eval: "safe", wrap: true });
+      matches = JSONPath({
+        path: action.target,
+        json: spec,
+        resultType: "all",
+        eval: "safe",
+        wrap: true,
+      }) as typeof matches;
     } catch (error) {
       throw new Error(
         `Invalid overlay target '${action.target}': ${error instanceof Error ? error.message : String(error)}`,
@@ -650,6 +649,7 @@ const applyExamplePolicy = (spec: ObjectNode, config: HarToOpenAPIConfig, captur
   const sanitize = (value: unknown, context: SampleContext): unknown => {
     if (
       context.force ||
+      (context.bodyPath.length > 0 && context.redactQueryField?.(context.bodyPath[0])) ||
       context.bodyPath.some((_token, index) => isTarget(context.bodyPath.slice(0, index + 1), context.pointers)) ||
       isTarget([], context.pointers)
     ) {

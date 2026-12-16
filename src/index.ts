@@ -1,15 +1,16 @@
 import type {
-  OpenApiSpec,
   OperationObject,
   ParameterObject,
   PathItemObject,
   PathsObject,
   ResponseObject,
+  SchemaObject,
+  SecuritySchemeObject,
   ServerObject,
 } from "@loopback/openapi-v3-types";
 import type { Entry, Har, QueryString, Response } from "har-format";
 import * as YAML from "js-yaml";
-import { cloneDeep, groupBy } from "lodash-es";
+import { cloneDeep, groupBy, isEqual } from "lodash-es";
 import {
   addMethod,
   addQueryStringParams,
@@ -32,7 +33,7 @@ import { validateConfig } from "./config.js";
 import { ConversionError } from "./diagnostics.js";
 import { addResponse } from "./utils/baseResponse.js";
 import { DEFAULT_AUTH_HEADERS } from "./utils/headers.js";
-import { mergeScalarSchemas } from "./utils/inference.js";
+import { coerceExampleValue, mergeScalarSchemas } from "./utils/inference.js";
 import { isStandardMethod } from "./utils/methods.js";
 import { createApiSpec } from "./utils/spec.js";
 import { parameterizeUrl } from "./utils/string.js";
@@ -84,6 +85,8 @@ const fillInfoTemplate = (template: string, values: Record<string, string>) => {
   return template.replace(/\{(domain|generatedAt)\}/g, (_, key: "domain" | "generatedAt") => values[key]);
 };
 
+const mimeEssence = (value: string) => value.split(";")[0].trim().toLowerCase();
+
 const getResponseMimeType = (response: Response | undefined) => {
   if (!response) {
     return undefined;
@@ -91,37 +94,35 @@ const getResponseMimeType = (response: Response | undefined) => {
 
   const explicitMimeType = response.content?.mimeType?.trim();
   if (explicitMimeType) {
-    return explicitMimeType.split(";")[0].trim().toLowerCase();
+    return mimeEssence(explicitMimeType);
   }
 
   const headerMimeType = response.headers
     ?.find((header) => header.name.trim().toLowerCase() === "content-type")
     ?.value?.trim();
-  return headerMimeType?.split(";")[0].trim().toLowerCase();
+  return headerMimeType && mimeEssence(headerMimeType);
 };
 
-const mergePathParameters = (pathItem: PathItemObject, pathParams: ParameterObject[]) => {
+type PathParameters = ReturnType<typeof parameterizeUrl>["parameters"];
+
+const mergePathParameters = (pathItem: PathItemObject, pathParams: PathParameters) => {
   if (!pathParams.length) {
     return;
   }
 
   pathItem.parameters ??= [];
-  for (const nextParam of pathParams) {
-    const existingParam = pathItem.parameters.find(
-      (param) => "$ref" in param === false && "in" in param && param.in === "path" && param.name === nextParam.name,
+  for (const { name, rawValue, schema } of pathParams) {
+    const existing = pathItem.parameters.find(
+      (param): param is ParameterObject => "in" in param && param.in === "path" && param.name === name,
     );
-    if (existingParam && !("$ref" in existingParam)) {
-      const mergedSchema = mergeScalarSchemas(existingParam.schema as any, nextParam.schema as any);
-      const nextDefault = nextParam.schema && !("$ref" in nextParam.schema) ? nextParam.schema.default : undefined;
-      existingParam.schema = {
-        ...mergedSchema,
-        default: nextDefault,
-      } as ParameterObject["schema"];
-      existingParam.example = nextParam.example;
-      continue;
+    const merged = existing ? mergeScalarSchemas(existing.schema as SchemaObject, schema) : schema;
+    const example = coerceExampleValue(rawValue, merged);
+    const parameter = existing ?? ({ in: "path", name, required: true } as ParameterObject);
+    parameter.schema = { ...merged, default: example };
+    parameter.example = example;
+    if (!existing) {
+      pathItem.parameters.push(parameter);
     }
-
-    pathItem.parameters.push(nextParam);
   }
 };
 
@@ -192,6 +193,7 @@ const mergeResponseObjects = (current: ResponseObject | undefined, next: Respons
   return {
     ...current,
     ...next,
+    description: next.description || current.description,
     headers: {
       ...current.headers,
       ...next.headers,
@@ -221,6 +223,7 @@ const getConfig = (config?: HarToOpenAPIConfig): InternalConfig => {
   internalConfig.logErrors ??= false;
   internalConfig.includeDomains = normalizeDomains(internalConfig.includeDomains);
   internalConfig.excludeDomains = normalizeDomains(internalConfig.excludeDomains);
+  internalConfig.mimeTypes = internalConfig.mimeTypes?.map(mimeEssence);
 
   if (internalConfig.guessAuthenticationHeaders) {
     internalConfig.securityHeaders ??= [];
@@ -303,7 +306,7 @@ const generateSpecsWithReport = async <T extends Har>(
       if (typeof config?.onDiagnostic === "function") {
         config.onDiagnostic(diagnostic);
       }
-      if (config?.logErrors && diagnostic.level !== "info") {
+      if (config?.logErrors === true && diagnostic.level !== "info") {
         console.error(`[${diagnostic.code}] ${diagnostic.message}`);
       }
     }
@@ -430,7 +433,7 @@ const generateSpecsWithReport = async <T extends Har>(
         source: CaptureSource;
       }>
     >();
-    const responseBodySamples = new WeakMap<OperationObject, Map<number, CapturedResponse[]>>();
+    const responseSamples = new WeakMap<OperationObject, Map<number, CapturedResponse[]>>();
     const observations = new WeakMap<
       OperationObject,
       {
@@ -439,7 +442,8 @@ const generateSpecsWithReport = async <T extends Har>(
         parameterSamples: Array<{ query: Set<string>; header: Set<string> }>;
       }
     >();
-    const securitySchemes: NonNullable<OpenApiSpec["components"]>["securitySchemes"] = {};
+    const securitySchemes: Record<string, SecuritySchemeObject> = Object.create(null);
+    const securityHeaderNames = new Map<string, string>();
     const origins = new Set<string>();
     const labeledDomain = harEntriesForDomain[0].domain;
     const infoValues = { domain: labeledDomain, generatedAt: new Date().toISOString() };
@@ -454,7 +458,7 @@ const generateSpecsWithReport = async <T extends Har>(
           urlObj.pathname = urlObj.pathname.replace(matcher, replacement);
         }
         let urlPath = urlObj.pathname;
-        let pathParams: ParameterObject[] = [];
+        let pathParams: PathParameters = [];
         if (attemptToParameterizeUrl) {
           const parameterized = parameterizeUrl(urlPath, minLengthForNumericPath, inferParameterTypes);
           urlPath = parameterized.path;
@@ -516,11 +520,20 @@ const generateSpecsWithReport = async <T extends Har>(
             method,
           });
         }
-        if (securityHeaders?.length && requestHeaders?.length) {
-          const security = getSecurity(requestHeaders, securityHeaders, item.request.cookies);
+        if (securityHeaders?.length && (requestHeaders?.length || item.request.cookies?.length)) {
+          const security = getSecurity(
+            requestHeaders ?? [],
+            securityHeaders,
+            item.request.cookies,
+            securityHeaderNames,
+          );
           if (security) {
             Object.assign(securitySchemes, security.schemes);
-            operation.security = [security.requirement];
+            // Each request's schemes are used together. Separate requests can show alternatives.
+            operation.security ??= [];
+            if (!operation.security.some((existing) => isEqual(existing, security.requirement))) {
+              operation.security.push(security.requirement);
+            }
           }
         }
         if (queryStrings.length) {
@@ -561,25 +574,13 @@ const generateSpecsWithReport = async <T extends Har>(
           samples.push({ postData: item.request.postData, headers: requestHeaders, source });
           requestBodySamples.set(operation, samples);
         }
-        if (hasValidResponse && useBodies && item.response) {
-          const samplesByStatus = responseBodySamples.get(operation) ?? new Map<number, CapturedResponse[]>();
+        if (hasValidResponse && item.response) {
+          // Header observations survive missing content and body-only filters.
+          const samplesByStatus = responseSamples.get(operation) ?? new Map<number, CapturedResponse[]>();
           const samples = samplesByStatus.get(status) ?? [];
-          // Response content is optional in real-world partial HAR exports.
-          if (item.response.content) {
-            samples.push({ ...item.response, source });
-          } else if (method !== "head" && status !== 204 && status !== 304) {
-            diagnose({
-              level: "warning",
-              code: "body-missing",
-              message: "Response content was not captured.",
-              source,
-              path: urlPath,
-              method,
-              status,
-            });
-          }
+          samples.push({ ...item.response, source });
           samplesByStatus.set(status, samples);
-          responseBodySamples.set(operation, samplesByStatus);
+          responseSamples.set(operation, samplesByStatus);
         }
         origins.add(sourceUrl.origin);
         report.processedEntries++;
@@ -689,10 +690,7 @@ const generateSpecsWithReport = async <T extends Har>(
             });
           }
         }
-        for (const [status, samples] of responseBodySamples.get(operation) ?? []) {
-          if (!samples.length) {
-            continue;
-          }
+        for (const [status, samples] of responseSamples.get(operation) ?? []) {
           try {
             const body = await buildResponseBodyFromSamples(samples, { urlPath: pathKey, method }, internalConfig);
             if (body) {

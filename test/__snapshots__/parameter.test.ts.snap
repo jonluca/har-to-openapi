@@ -124,7 +124,7 @@ exports[`Parameterized URLs > Can parse the parameterized url properly 1`] = `
                   },
                 },
               },
-              "description": "",
+              "description": "Created",
               "headers": {},
             },
           },
@@ -265,7 +265,7 @@ exports[`Parameterized URLs > Can parse the parameterized url properly 1`] = `
                   },
                 },
               },
-              "description": "",
+              "description": "Created",
               "headers": {},
             },
           },
@@ -384,7 +384,7 @@ exports[`Parameterized URLs > Can parse the parameterized url properly 1`] = `
                   },
                 },
               },
-              "description": "",
+              "description": "Created",
               "headers": {},
             },
           },
@@ -513,7 +513,7 @@ exports[`Parameterized URLs > Can parse the parameterized url properly 1`] = `
                   },
                 },
               },
-              "description": "",
+              "description": "Created",
               "headers": {},
             },
           },
@@ -652,7 +652,7 @@ exports[`Parameterized URLs > Can parse the parameterized url properly 1`] = `
                   },
                 },
               },
-              "description": "",
+              "description": "Created",
               "headers": {},
             },
           },
@@ -772,7 +772,7 @@ exports[`Parameterized URLs > Can parse the parameterized url properly 1`] = `
                   },
                 },
               },
-              "description": "",
+              "description": "Created",
               "headers": {},
             },
           },
@@ -877,7 +877,7 @@ paths:
                 required: []
                 title: LoginDatePostResponse
                 type: object
-          description: ''
+          description: Created
           headers: {}
       summary: Post Login Date By Date
   /login/date/{date}/id/{id}/uuid/{uuid}:
@@ -978,7 +978,7 @@ paths:
                 required: []
                 title: LoginDateIDUUIDPostResponse
                 type: object
-          description: ''
+          description: Created
           headers: {}
       summary: Post Login Date By Date Id By ID Uuid By UUID
   /login/id/{id}:
@@ -1063,7 +1063,7 @@ paths:
                 required: []
                 title: LoginIDPostResponse
                 type: object
-          description: ''
+          description: Created
           headers: {}
       summary: Post Login Id By ID
   /login/id/{id}/idTwo/{id1}:
@@ -1155,7 +1155,7 @@ paths:
                 required: []
                 title: LoginIDIDTwoId1PostResponse
                 type: object
-          description: ''
+          description: Created
           headers: {}
       summary: Post Login Id By ID Id Two
   /login/id/{id}/idTwo/{id1}/{bool}:
@@ -1254,7 +1254,7 @@ paths:
                 required: []
                 title: LoginIDIDTwoId1BoolPostResponse
                 type: object
-          description: ''
+          description: Created
           headers: {}
       summary: Post Login Id By ID Id Two Set True
   /login/uuid/{uuid}:
@@ -1340,7 +1340,7 @@ paths:
                 required: []
                 title: LoginUUIDPostResponse
                 type: object
-          description: ''
+          description: Created
           headers: {}
       summary: Post Login Uuid By UUID
 servers:

@@ -171,20 +171,11 @@ const getBaseSchemaFallback = (mimeType: ParsedMimeType, isBase64Encoded: boolea
   };
 };
 
-const mapFormText = (text: string) => {
-  const searchParams = new URLSearchParams(text);
-  const fields: FormFieldObservation[] = [];
-  searchParams.forEach((value, key) => {
-    fields.push({
-      name: key,
-      value,
-      isBinary: false,
-    });
-  });
-  return fields;
-};
-
-const getFormFields = (postData: PostData | Content, text: string | undefined): FormFieldObservation[] => {
+const getFormFields = async (
+  { postData, headers }: BodySample,
+  text: string | undefined,
+  mimeType: string,
+): Promise<FormFieldObservation[] | undefined> => {
   if ("params" in postData && postData.params?.length) {
     return postData.params.map((param) => ({
       name: param.name,
@@ -193,11 +184,30 @@ const getFormFields = (postData: PostData | Content, text: string | undefined): 
     }));
   }
 
-  if (text !== undefined) {
-    return mapFormText(text);
+  if (!text) {
+    return [];
+  }
+  if (parseMimeType(mimeType).essence === "application/x-www-form-urlencoded") {
+    return Array.from(new URLSearchParams(text), ([name, value]) => ({ name, value, isBinary: false }));
   }
 
-  return [];
+  // Some HAR exporters retain the multipart boundary only in the Content-Type header.
+  for (const type of new Set([mimeType, getHeaderValue(headers, "content-type")])) {
+    if (!type || parseMimeType(type).essence !== "multipart/form-data") {
+      continue;
+    }
+    try {
+      const form = await new globalThis.Response(text, { headers: { "Content-Type": type } }).formData();
+      return Array.from(form, ([name, value]) => ({
+        name,
+        value: typeof value === "string" ? value : "",
+        isBinary: typeof value !== "string",
+      }));
+    } catch {
+      // Never fall back to URL decoding, which can expose file data as field names.
+    }
+  }
+  return undefined;
 };
 
 const mergeFormSamples = (samples: FormSample[], config: InternalConfig): SchemaObject | undefined => {
@@ -399,19 +409,10 @@ const buildBodyContentFromSamples = async (
     const mimeTypeValue = getMimeType(sample.postData, sample.headers, config);
     const text = getDecodedText(sample.postData);
     const hasFields = "params" in sample.postData && Boolean(sample.postData.params?.length);
-    const bodyAllowed =
-      details.suffix !== "response" ||
-      (details.method.toLowerCase() !== "head" &&
-        sample.status !== 204 &&
-        sample.status !== 304 &&
-        !(sample.status !== undefined && sample.status >= 100 && sample.status < 200));
-    if (
-      !bodyAllowed ||
-      (details.suffix === "response" && text === "" && "size" in sample.postData && sample.postData.size === 0)
-    ) {
+    if (details.suffix === "response" && text === "" && "size" in sample.postData && sample.postData.size === 0) {
       continue;
     }
-    if (bodyAllowed && text === undefined && !hasFields && "size" in sample.postData && sample.postData.size > 0) {
+    if (text === undefined && !hasFields && "size" in sample.postData && sample.postData.size > 0) {
       config.onDiagnostic?.({
         level: "warning",
         code: "body-missing",
@@ -443,12 +444,26 @@ const buildBodyContentFromSamples = async (
     state.status = sample.status;
 
     if (isFormLikeMimeType(mimeType)) {
-      const fields = getFormFields(sample.postData, text);
       const hasCapturedFields =
         text !== undefined || ("params" in sample.postData && Array.isArray(sample.postData.params));
       if (hasCapturedFields) {
-        state.formSamples.push({ kind: "form", fields });
-        state.kind = "form";
+        const fields = await getFormFields(sample, text, mimeTypeValue);
+        if (fields) {
+          state.formSamples.push({ kind: "form", fields });
+          state.kind = "form";
+        } else {
+          config.onDiagnostic?.({
+            level: "warning",
+            code: "schema-fallback",
+            message: "Could not parse multipart form data. Skipping field inference for this sample.",
+            source: sample.source,
+            path: details.urlPath,
+            method: details.method,
+            status: sample.status,
+            mimeType: mimeEssence,
+          });
+          state.schema = { type: "object" };
+        }
         contentStates.set(mimeEssence, state);
       } else if (!config.mimeTypes || config.mimeTypes.includes(mimeEssence)) {
         state.kind = "raw";
@@ -504,7 +519,8 @@ const buildBodyContentFromSamples = async (
           details.suffix,
           config.openapiVersion ?? "3.0.0",
         );
-        schema = structuredClone(inferred);
+        // Dereferenced schemas can share objects. Give each occurrence its own required fields and evidence.
+        schema = JSON.parse(JSON.stringify(inferred)) as SchemaObject;
         if (config.validate || config.strict) {
           removeEmptyRequired(schema);
         }
@@ -553,27 +569,22 @@ const buildBodyContentFromSamples = async (
   return Object.keys(content).length ? content : undefined;
 };
 
-const getCustomResponseHeaders = (headers: Header[] | undefined, config: InternalConfig): HeadersObject | undefined => {
-  const responseHeaders = headers || [];
-  const customHeaders = config.filterStandardHeaders
-    ? responseHeaders.filter((header) => {
-        return !shouldFilterHeader(header.name, config.securityHeaders);
-      })
-    : responseHeaders;
-
-  if (!customHeaders.length) {
+const getCustomResponseHeaders = (responses: Response[], config: InternalConfig): HeadersObject | undefined => {
+  const names = new Map<string, string>();
+  for (const response of responses) {
+    for (const { name } of response.headers ?? []) {
+      const key = name.toLowerCase();
+      if (!names.has(key) && !(config.filterStandardHeaders && shouldFilterHeader(name, config.securityHeaders))) {
+        names.set(key, name);
+      }
+    }
+  }
+  if (!names.size) {
     return undefined;
   }
-
-  return customHeaders.reduce<HeadersObject>((acc, header) => {
-    acc[header.name] = {
-      description: `Custom header ${header.name}`,
-      schema: {
-        type: "string",
-      },
-    };
-    return acc;
-  }, {} as HeadersObject);
+  return Object.fromEntries(
+    Array.from(names.values(), (name) => [name, { description: `Custom header ${name}`, schema: { type: "string" } }]),
+  );
 };
 
 export const buildRequestBodyFromSamples = async (
@@ -604,31 +615,34 @@ export const buildResponseBodyFromSamples = async (
   details: { urlPath: string; method: string },
   config: InternalConfig,
 ): Promise<ResponseObject | undefined> => {
-  const content = await buildBodyContentFromSamples(
-    responses.map((response) => ({
-      postData: response.content,
-      headers: response.headers,
-      source: response.source,
-      status: response.status,
-    })),
-    {
-      ...details,
-      suffix: "response",
-    },
-    config,
-  );
-
-  const mergedHeaders = responses.reduce<HeadersObject | undefined>((acc, response) => {
-    const nextHeaders = getCustomResponseHeaders(response.headers, config);
-    if (!nextHeaders) {
-      return acc;
+  const bodySamples: BodySample[] = [];
+  for (const { status, content, headers, source } of responses) {
+    if (
+      config.ignoreBodiesForStatusCodes?.includes(status) ||
+      details.method.toLowerCase() === "head" ||
+      (status >= 100 && status < 200) ||
+      status === 204 ||
+      status === 205 ||
+      status === 304
+    ) {
+      continue;
     }
-    return {
-      ...acc,
-      ...nextHeaders,
-    };
-  }, undefined);
-
+    if (!content) {
+      config.onDiagnostic?.({
+        level: "warning",
+        code: "body-missing",
+        message: "Response content was not captured.",
+        source,
+        path: details.urlPath,
+        method: details.method,
+        status,
+      });
+      continue;
+    }
+    bodySamples.push({ postData: content, headers, source, status });
+  }
+  const content = await buildBodyContentFromSamples(bodySamples, { ...details, suffix: "response" }, config);
+  const mergedHeaders = getCustomResponseHeaders(responses, config);
   if (!content && !mergedHeaders) {
     return undefined;
   }
@@ -706,32 +720,25 @@ export const addMethod = (method: string, url: URL, config: InternalConfig): Ope
 export const addRequestHeaders = (specMethod: OperationObject, headers: Header[], config: InternalConfig) => {
   const parameters = (specMethod.parameters ??= []);
   const { filterStandardHeaders, securityHeaders = [] } = config;
-  const existingParameterKeys = new Set(
-    parameters.map((parameter: any) => `${parameter.name}:${parameter.in}:${parameter.$ref}`),
-  );
-  const customHeaders = filterStandardHeaders
-    ? headers.filter((header) => {
-        return !shouldFilterHeader(header.name, securityHeaders);
-      })
-    : headers;
-  customHeaders.forEach((header) => {
-    const parameterKey = `${header.name}:header:undefined`;
-    if (existingParameterKeys.has(parameterKey)) {
-      return;
+  const byName = new Map<string, ParameterObject>();
+  for (const parameter of parameters) {
+    if ("in" in parameter && parameter.in === "header") {
+      byName.set(parameter.name.toLowerCase(), parameter);
     }
-
-    existingParameterKeys.add(parameterKey);
-    parameters.push({
-      schema: {
-        type: "string",
-        default: header.value,
-        example: header.value,
-      },
-      in: "header",
-      name: header.name,
-      description: header.name,
-    } as ParameterObject);
-  });
+  }
+  for (const { name, value } of headers) {
+    if (filterStandardHeaders && shouldFilterHeader(name, securityHeaders)) {
+      continue;
+    }
+    const key = name.toLowerCase();
+    let parameter = byName.get(key);
+    if (!parameter) {
+      parameter = { in: "header", name, description: name } as ParameterObject;
+      byName.set(key, parameter);
+      parameters.push(parameter);
+    }
+    parameter.schema = { type: "string", default: value, example: value };
+  }
 };
 
 const blockedBracketRootsByOperation = new WeakMap<OperationObject, Set<string>>();
@@ -826,9 +833,11 @@ export const getSecurity = (
   headers: Header[],
   securityHeaders: string[],
   cookies: Cookie[] | undefined,
+  headerNames = new Map<string, string>(),
 ): SecurityExtraction | undefined => {
-  const requirement: SecurityRequirementObject = {};
-  const schemes: Record<string, SecuritySchemeObject> = {};
+  const requirement: SecurityRequirementObject = Object.create(null);
+  const schemes: Record<string, SecuritySchemeObject> = Object.create(null);
+  const authCookies = securityHeaders.includes("cookie") ? [...(cookies ?? [])] : [];
   headers.forEach((header) => {
     const headerName = header.name.trim().toLowerCase();
     if (!securityHeaders.includes(headerName)) {
@@ -856,31 +865,24 @@ export const getSecurity = (
     }
 
     if (headerName === "cookie") {
-      const cookieValues = (cookies?.length ? cookies : parseCookiesFromHeader(header.value)).filter((cookie) =>
-        isLikelyAuthCookieName(cookie.name),
-      );
-      if (!cookieValues.length) {
-        return;
+      if (!cookies?.length) {
+        authCookies.push(...parseCookiesFromHeader(header.value));
       }
-      cookieValues.forEach((cookie) => {
-        const securityName = getCookieSecurityName(cookie);
-        requirement[securityName] = [];
-        schemes[securityName] = {
-          type: "apiKey",
-          name: cookie.name,
-          in: "cookie",
-        };
-      });
       return;
     }
 
-    requirement[header.name] = [];
-    schemes[header.name] = {
-      type: "apiKey",
-      name: header.name,
-      in: "header",
-    };
+    const name = headerNames.get(headerName) ?? header.name;
+    headerNames.set(headerName, name);
+    requirement[name] = [];
+    schemes[name] = { type: "apiKey", name, in: "header" };
   });
+  for (const cookie of authCookies) {
+    if (isLikelyAuthCookieName(cookie.name)) {
+      const name = getCookieSecurityName(cookie);
+      requirement[name] = [];
+      schemes[name] = { type: "apiKey", name: cookie.name, in: "cookie" };
+    }
+  }
   if (Object.keys(requirement).length === 0) {
     return undefined;
   }

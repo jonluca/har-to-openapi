@@ -1,4 +1,4 @@
-import { describe, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import { generateSpec } from "../src/index.js";
 import {
   formDataHar,
@@ -121,5 +121,57 @@ describe("Body and header tests", async () => {
       },
       required: ["title", "file"],
     });
+  });
+
+  test.each(["mimeType", "header"])("parses multipart text with the boundary from %s", async (source) => {
+    const input = multipartMergeHar();
+    const [entry] = input.log.entries;
+    input.log.entries = [entry];
+    const type = "multipart/form-data";
+    const withBoundary = type + '; boundary="upload-boundary"';
+    entry.request.headers = [{ name: "content-type", value: source === "header" ? withBoundary : type }];
+    entry.request.postData = {
+      mimeType: source === "mimeType" ? withBoundary : type,
+      text: [
+        "--upload-boundary",
+        'Content-Disposition: form-data; name="tag"',
+        "",
+        "a+b&c=d",
+        "--upload-boundary",
+        'Content-Disposition: form-data; name="tag"',
+        "",
+        "second",
+        "--upload-boundary",
+        'Content-Disposition: form-data; name="file"; filename="private-name.txt"',
+        "Content-Type: text/plain",
+        "",
+        "private-content",
+        "--upload-boundary--",
+        "",
+      ].join("\r\n"),
+    };
+
+    const { spec, yamlSpec } = await generateSpec(input, { strict: true, examples: "multiple" });
+    const media = spec.paths["/upload"].post.requestBody.content[type];
+    expect(media.schema.properties).toEqual({
+      tag: { type: "array", items: { type: "string" } },
+      file: { type: "string", format: "binary" },
+    });
+    expect(media.examples.sample_1.value).toEqual({ tag: ["a+b&c=d", "second"] });
+    expect(yamlSpec).not.toContain("private-");
+  });
+
+  test("does not treat malformed multipart data as field names or discard valid samples", async () => {
+    const input = multipartMergeHar();
+    const [first, second] = input.log.entries;
+    first.request.postData!.text = "ignored-text";
+    second.request.postData = { mimeType: "multipart/form-data", text: "private-body=value" };
+    const result = await generateSpec(input, { includeReport: true, examples: "multiple" });
+    const media = result.spec.paths["/upload"].post.requestBody.content["multipart/form-data"];
+    expect(Object.keys(media.schema.properties).sort()).toEqual(["file", "publish", "title"]);
+    expect(result.report!.diagnostics).toMatchObject([
+      { code: "schema-fallback", level: "warning", source: { inputIndex: 0, entryIndex: 1 } },
+    ]);
+    expect(JSON.stringify(result)).not.toContain("private-body");
   });
 });

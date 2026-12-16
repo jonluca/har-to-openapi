@@ -1,6 +1,6 @@
 import { describe, test } from "vitest";
 import { generateSpec } from "../src/index.js";
-import { allTestHars, OpenAPISchemaValidator } from "./test-utils.js";
+import { allTestHars, OpenAPISchemaValidator, snapshotRedaction } from "./test-utils.js";
 
 describe("Snapshots and validity", async () => {
   const hars = allTestHars();
@@ -10,7 +10,7 @@ describe("Snapshots and validity", async () => {
   await Promise.all(
     hars.map(async (entry) => {
       const { file, har } = entry;
-      const spec = await generateSpec(har);
+      const spec = await generateSpec(har, { redact: snapshotRedaction });
       test(`Sample API ${file} matches snapshot`, ({ expect }) => {
         expect(spec).toMatchSnapshot();
       });
